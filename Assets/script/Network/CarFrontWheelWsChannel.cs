@@ -1,10 +1,11 @@
 using System;
+using System.Collections.Concurrent;
 using UnityEngine;
 
 /// <summary>
 /// Bidirectional WebSocket channel for /car_C_front_wheel.
-/// - Receives binary float32[] (little-endian) from ROS and exposes latest values.
-/// - Can send float32[] back to ROS using the same binary format.
+/// - Receives std_msgs/Float32MultiArray from rosbridge and exposes latest values.
+/// - Sends std_msgs/Float32MultiArray via rosbridge publish.
 ///
 /// Requires WsClientSharp on the same GameObject (websocket-sharp).
 /// </summary>
@@ -26,7 +27,19 @@ public class CarFrontWheelWsChannel : MonoBehaviour
     public bool sendTestOnStart;
     public float[] testPayload = new float[] { 1f, 2f, 3f };
 
-    private readonly object _dataLock = new object();
+    [Header("ROSBridge")]
+    public string receiveTopic = "/car_C_front_wheel";
+    public string sendTopic = "/car_C_front_wheel";
+    [Tooltip("ROS2 type format: package/msg/Type. Leave empty for subscribe auto type.")]
+    public string messageType = "std_msgs/msg/Float32MultiArray";
+
+    private readonly ConcurrentQueue<float[]> _queue = new();
+
+    [Serializable]
+    private class Float32MultiArrayMsg
+    {
+        public float[] data;
+    }
 
     private void Awake()
     {
@@ -37,15 +50,30 @@ public class CarFrontWheelWsChannel : MonoBehaviour
             enabled = false;
             return;
         }
-
-        wsClient.OnBinaryMessage += HandleBinary;
     }
 
     private void Start()
     {
+        wsClient.OnConnected += HandleConnected;
+        wsClient.OnRosbridgePublish += HandlePublish;
+
+        if (wsClient.IsConnected) HandleConnected();
+
         if (sendTestOnStart)
         {
             SendFloatArray(testPayload);
+        }
+    }
+
+    private void Update()
+    {
+        float[] latest = null;
+        while (_queue.TryDequeue(out var data)) latest = data;
+
+        if (latest != null)
+        {
+            latestData = latest;
+            hasNewFrame = true;
         }
     }
 
@@ -59,47 +87,76 @@ public class CarFrontWheelWsChannel : MonoBehaviour
     {
         if (wsClient != null)
         {
-            wsClient.OnBinaryMessage -= HandleBinary;
+            wsClient.OnConnected -= HandleConnected;
+            wsClient.OnRosbridgePublish -= HandlePublish;
+            wsClient.Unsubscribe(receiveTopic);
+            wsClient.Unadvertise(sendTopic);
         }
     }
 
-    private void HandleBinary(byte[] data)
+    private void HandleConnected()
     {
-        if (data == null || data.Length < 4 || (data.Length % 4) != 0) return;
+        string subTopic = NormalizeTopic(receiveTopic);
+        string pubTopic = NormalizeTopic(sendTopic);
+        string typeOrNull = NormalizeRos2TypeOrNull(messageType);
 
-        int count = data.Length / 4;
-        var values = new float[count];
-
-        for (int i = 0; i < count; i++)
+        wsClient.Subscribe(subTopic, typeOrNull);
+        if (!string.IsNullOrWhiteSpace(typeOrNull))
         {
-            int offset = i * 4;
-            uint u = (uint)(data[offset]
-                            | (data[offset + 1] << 8)
-                            | (data[offset + 2] << 16)
-                            | (data[offset + 3] << 24));
-            values[i] = BitConverter.ToSingle(BitConverter.GetBytes(u), 0);
+            wsClient.Advertise(pubTopic, typeOrNull);
         }
-
-        lock (_dataLock)
+        else
         {
-            latestData = values;
-            hasNewFrame = true;
+            Debug.LogWarning("[CarFrontWheelWsChannel] messageType is empty/invalid. Subscribe uses auto type, Advertise is skipped.");
+        }
+    }
+
+    private void HandlePublish(string topic, string msgJson)
+    {
+        if (!string.Equals(topic, receiveTopic, StringComparison.Ordinal)) return;
+        if (string.IsNullOrWhiteSpace(msgJson)) return;
+
+        try
+        {
+            var msg = JsonUtility.FromJson<Float32MultiArrayMsg>(msgJson);
+            if (msg?.data == null || msg.data.Length == 0) return;
+            _queue.Enqueue(msg.data);
+        }
+        catch (Exception ex)
+        {
+            Debug.LogWarning($"[CarFrontWheelWsChannel] Failed to parse Float32MultiArray: {ex.Message}");
         }
     }
 
     public void SendFloatArray(float[] values)
     {
         if (wsClient == null || values == null || values.Length == 0) return;
+        wsClient.PublishRaw(NormalizeTopic(sendTopic), JsonUtility.ToJson(new Float32MultiArrayMsg { data = values }));
+    }
 
-        var payload = new byte[values.Length * 4];
-        for (int i = 0; i < values.Length; i++)
+    private static string NormalizeTopic(string t)
+    {
+        if (string.IsNullOrWhiteSpace(t)) return "/";
+        string s = t.Trim();
+        if (!s.StartsWith("/")) s = "/" + s;
+        if (s.Length > 1) s = s.TrimEnd('/');
+        return s;
+    }
+
+    private static string NormalizeRos2TypeOrNull(string t)
+    {
+        if (string.IsNullOrWhiteSpace(t)) return null;
+
+        string s = t.Trim();
+        string[] parts = s.Split('/');
+        if (parts.Length == 3 && parts[1] == "msg" &&
+            !string.IsNullOrWhiteSpace(parts[0]) &&
+            !string.IsNullOrWhiteSpace(parts[2]))
         {
-            byte[] bytes = BitConverter.GetBytes(values[i]);
-            // Ensure little-endian on the wire
-            if (!BitConverter.IsLittleEndian) Array.Reverse(bytes);
-            Buffer.BlockCopy(bytes, 0, payload, i * 4, 4);
+            return s;
         }
 
-        wsClient.SendBinary(payload);
+        Debug.LogWarning($"[CarFrontWheelWsChannel] Ignore invalid ROS2 type '{s}'. Use 'package/msg/Type' or leave empty.");
+        return null;
     }
 }

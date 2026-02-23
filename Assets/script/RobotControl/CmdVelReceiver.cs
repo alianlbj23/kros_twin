@@ -5,6 +5,9 @@ using UnityEngine;
 public class CmdVelReceiver : MonoBehaviour
 {
     public WsClientSharp ws;
+    public string topic = "/cmd_vel";
+    [Tooltip("ROS2 type format: package/msg/Type. Leave empty for subscribe auto type.")]
+    public string messageType = "geometry_msgs/msg/Twist";
 
     [Serializable]
     public struct Twist
@@ -17,44 +20,66 @@ public class CmdVelReceiver : MonoBehaviour
 
     private readonly ConcurrentQueue<Twist> _queue = new();
 
-    private const int FloatSize = 4;
-    private const int TwistFloatCount = 6;
-    private const int TwistByteSize = TwistFloatCount * FloatSize; // 24 bytes
+    [Serializable]
+    private class Vector3Msg
+    {
+        public float x;
+        public float y;
+        public float z;
+    }
+
+    [Serializable]
+    private class TwistMsg
+    {
+        public Vector3Msg linear;
+        public Vector3Msg angular;
+    }
 
     void OnEnable()
     {
         if (ws != null)
-            ws.OnBinaryMessage += OnBinary;
+        {
+            ws.OnConnected += OnConnected;
+            ws.OnRosbridgePublish += OnPublish;
+            if (ws.IsConnected) OnConnected();
+        }
     }
 
     void OnDisable()
     {
         if (ws != null)
-            ws.OnBinaryMessage -= OnBinary;
+        {
+            ws.OnConnected -= OnConnected;
+            ws.OnRosbridgePublish -= OnPublish;
+            ws.Unsubscribe(NormalizeTopic(topic));
+        }
     }
 
-    private void OnBinary(byte[] data)
+    private void OnConnected()
     {
-        if (data == null) return;
+        ws.Subscribe(NormalizeTopic(topic), NormalizeRos2TypeOrNull(messageType));
+    }
 
-        // Expect exactly 6 floats (linear xyz + angular xyz)
-        if (data.Length != TwistByteSize) return;
+    private void OnPublish(string incomingTopic, string msgJson)
+    {
+        if (!string.Equals(NormalizeTopic(incomingTopic), NormalizeTopic(topic), StringComparison.Ordinal)) return;
+        if (string.IsNullOrWhiteSpace(msgJson)) return;
 
-        float lx = ReadFloatLE(data, 0);
-        float ly = ReadFloatLE(data, 4);
-        float lz = ReadFloatLE(data, 8);
-
-        float ax = ReadFloatLE(data, 12);
-        float ay = ReadFloatLE(data, 16);
-        float az = ReadFloatLE(data, 20);
-
-        var twist = new Twist
+        try
         {
-            linear = new Vector3(lx, ly, lz),
-            angular = new Vector3(ax, ay, az),
-        };
+            var msg = JsonUtility.FromJson<TwistMsg>(msgJson);
+            if (msg?.linear == null || msg.angular == null) return;
 
-        _queue.Enqueue(twist);
+            _queue.Enqueue(new Twist
+            {
+                linear = new Vector3(msg.linear.x, msg.linear.y, msg.linear.z),
+                angular = new Vector3(msg.angular.x, msg.angular.y, msg.angular.z),
+            });
+        }
+        catch (Exception ex)
+        {
+            Debug.LogWarning($"[CmdVelReceiver] Failed to parse Twist message: {ex.Message}");
+        }
     }
 
     void Update()
@@ -72,16 +97,29 @@ public class CmdVelReceiver : MonoBehaviour
             OnCmdVel?.Invoke(latest);
     }
 
-    private static float ReadFloatLE(byte[] data, int offset)
+    private static string NormalizeTopic(string t)
     {
-        // Python side uses struct.pack('<6f', ...) => little-endian
-        if (BitConverter.IsLittleEndian)
-            return BitConverter.ToSingle(data, offset);
+        if (string.IsNullOrWhiteSpace(t)) return "/";
+        string s = t.Trim();
+        if (!s.StartsWith("/")) s = "/" + s;
+        if (s.Length > 1) s = s.TrimEnd('/');
+        return s;
+    }
 
-        // Big-endian machine fallback
-        var tmp = new byte[4];
-        Buffer.BlockCopy(data, offset, tmp, 0, 4);
-        Array.Reverse(tmp);
-        return BitConverter.ToSingle(tmp, 0);
+    private static string NormalizeRos2TypeOrNull(string t)
+    {
+        if (string.IsNullOrWhiteSpace(t)) return null;
+
+        string s = t.Trim();
+        string[] parts = s.Split('/');
+        if (parts.Length == 3 && parts[1] == "msg" &&
+            !string.IsNullOrWhiteSpace(parts[0]) &&
+            !string.IsNullOrWhiteSpace(parts[2]))
+        {
+            return s;
+        }
+
+        Debug.LogWarning($"[CmdVelReceiver] Ignore invalid ROS2 type '{s}'. Use 'package/msg/Type' or leave empty.");
+        return null;
     }
 }

@@ -38,6 +38,8 @@ public class ArticulationWheelRPMController : MonoBehaviour
     [SerializeField] private float[] currentRPMs; // per-wheel RPMs
     [SerializeField] private float targetFrontRPM; // from array[0]
     [SerializeField] private float targetRearRPM;  // from array[1]
+    [Tooltip("Print incoming receiver values and applied wheel targets.")]
+    public bool verboseLog = false;
 
     // Updated from receiver (thread-safe enough if receiver updates in Update() and this uses FixedUpdate)
     private volatile bool _hasTargets = false;
@@ -51,12 +53,20 @@ public class ArticulationWheelRPMController : MonoBehaviour
     {
         if (!subscribeReceiver || receiver == null) return;
         receiver.OnCarCArray += OnCarCArray;
+        if (verboseLog)
+        {
+            Debug.Log("[ArticulationWheelRPMController] Subscribed to CarCFrontWheelReceiver.");
+        }
     }
 
     void OnDisable()
     {
         if (!subscribeReceiver || receiver == null) return;
         receiver.OnCarCArray -= OnCarCArray;
+        if (verboseLog)
+        {
+            Debug.Log("[ArticulationWheelRPMController] Unsubscribed from CarCFrontWheelReceiver.");
+        }
     }
 
     private void OnCarCArray(float[] v)
@@ -73,6 +83,12 @@ public class ArticulationWheelRPMController : MonoBehaviour
 
         // If v.Length == 1 -> keep previous targetRearRPM
         _hasTargets = true;
+
+        if (verboseLog)
+        {
+            string rear = v.Length >= 2 ? targetRearRPM.ToString("F3") : $"{targetRearRPM:F3} (kept)";
+            Debug.Log($"[ArticulationWheelRPMController] OnCarCArray front={targetFrontRPM:F3}, rear={rear}, len={v.Length}");
+        }
     }
 
     void FixedUpdate()
@@ -97,6 +113,11 @@ public class ArticulationWheelRPMController : MonoBehaviour
         // RPM -> deg/s
         float frontDegPerSec = frontRPM * 6f * dir;
         float rearDegPerSec  = rearRPM  * 6f * dir;
+
+        if (verboseLog && _hasTargets)
+        {
+            Debug.Log($"[ArticulationWheelRPMController] Apply targetVelocity deg/s front={frontDegPerSec:F3}, rear={rearDegPerSec:F3}");
+        }
 
         // Apply:
         // wheels[0], wheels[1] = front two

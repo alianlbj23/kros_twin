@@ -1,59 +1,69 @@
 using System;
-using System.Collections.Generic;
 using UnityEngine;
 
 /// <summary>
-/// Sends LiDAR scan data over WebSocket as binary frames.
-/// Depends on WsClientSharp and MS200KLiDARSim (new version with LaserScanMsg).
-///
-/// Binary protocol (little-endian):
-/// Header:
-///   uint32 magic        ('LIDR')
-///   uint16 version
-///   uint32 pointCount
-///   int32  stamp_sec
-///   uint32 stamp_nanosec
-///   float32 angleMin
-///   float32 angleMax
-///   float32 angleIncrement
-///   float32 timeIncrement
-///   float32 scanTime
-///   float32 rangeMin
-///   float32 rangeMax
-/// Payload:
-///   float32 ranges[pointCount]
-///
-/// Notes:
-/// - We send ROS-like stamp (sec + nanosec) instead of float timestamp.
-/// - Optionally replace +Infinity ranges with rangeMax for compatibility.
+/// Sends sensor_msgs/LaserScan over rosbridge JSON messages.
+/// Depends on WsClientSharp and MS200KLiDARSim.
 /// </summary>
 [DisallowMultipleComponent]
 public class LidarSend : MonoBehaviour
 {
     [Header("Dependencies")]
-    [Tooltip("WebSocket client used to send binary data.")]
+    [Tooltip("WebSocket client used to send rosbridge messages.")]
     public WsClientSharp wsClient;
 
     [Tooltip("LiDAR simulator providing scan data.")]
     public MS200KLiDARSim lidar;
 
+    [Header("ROSBridge")]
+    public string topic = "/scan";
+    public string messageType = "sensor_msgs/msg/LaserScan";
+
     [Header("Send Options")]
     public bool sendOnScanReady = true;
 
-    [Header("Binary Format")]
-    [Tooltip("4-byte magic value at header start. Default is 'LIDR'.")]
-    public uint magic = 0x4C494452; // 'LIDR'
-
-    [Tooltip("Binary protocol version.")]
-    public ushort version = 2;
-
-    [Tooltip("If true, replace +Infinity with rangeMax in the outgoing payload.")]
+    [Tooltip("If true, replace non-finite ranges with rangeMax for JSON compatibility.")]
     public bool replaceInfinityWithRangeMax = true;
+
+    [Serializable]
+    private class RosTimeMsg
+    {
+        public int sec;
+        public uint nanosec;
+    }
+
+    [Serializable]
+    private class HeaderMsg
+    {
+        public RosTimeMsg stamp;
+        public string frame_id;
+    }
+
+    [Serializable]
+    private class LaserScanRosMsg
+    {
+        public HeaderMsg header;
+        public float angle_min;
+        public float angle_max;
+        public float angle_increment;
+        public float time_increment;
+        public float scan_time;
+        public float range_min;
+        public float range_max;
+        public float[] ranges;
+        public float[] intensities;
+    }
 
     private void OnEnable()
     {
         if (wsClient == null) wsClient = GetComponent<WsClientSharp>();
         if (lidar == null) lidar = GetComponent<MS200KLiDARSim>();
+
+        if (wsClient != null)
+        {
+            wsClient.OnConnected += HandleConnected;
+            if (wsClient.IsConnected) HandleConnected();
+        }
 
         if (lidar != null)
         {
@@ -63,10 +73,21 @@ public class LidarSend : MonoBehaviour
 
     private void OnDisable()
     {
+        if (wsClient != null)
+        {
+            wsClient.OnConnected -= HandleConnected;
+            wsClient.Unadvertise(topic);
+        }
+
         if (lidar != null)
         {
             lidar.OnScanReady -= HandleScanReady;
         }
+    }
+
+    private void HandleConnected()
+    {
+        wsClient.Advertise(topic, messageType);
     }
 
     private void HandleScanReady(MS200KLiDARSim.LaserScanMsg scan)
@@ -75,88 +96,49 @@ public class LidarSend : MonoBehaviour
         if (wsClient == null || !wsClient.IsConnected) return;
         if (scan.ranges == null || scan.ranges.Length == 0) return;
 
-        int n = scan.ranges.Length;
-
-        // Pre-allocate
-        // Header bytes:
-        // magic(4) + version(2) + pointCount(4)
-        // + stamp_sec(4) + stamp_nanosec(4)
-        // + 7 floats (28 bytes) = 4*7
-        // Total header = 4+2+4+4+4+28 = 46 bytes
-        // Payload = n * 4
-        int headerBytes = 46;
-        var buffer = new List<byte>(headerBytes + n * 4);
-
-        // Write header
-        AppendUInt32(buffer, magic);
-        AppendUInt16(buffer, version);
-        AppendUInt32(buffer, (uint)n);
-
-        // ROS-like stamp
-        AppendInt32(buffer, scan.header.stamp.sec);
-        AppendUInt32(buffer, scan.header.stamp.nanosec);
-
-        // LaserScan metadata
-        AppendFloat(buffer, scan.angle_min);
-        AppendFloat(buffer, scan.angle_max);
-        AppendFloat(buffer, scan.angle_increment);
-        AppendFloat(buffer, scan.time_increment);
-        AppendFloat(buffer, scan.scan_time);
-        AppendFloat(buffer, scan.range_min);
-        AppendFloat(buffer, scan.range_max);
-
-        // Payload: ranges
-        float rangeMax = scan.range_max;
-
-        for (int i = 0; i < n; i++)
+        float[] ranges = new float[scan.ranges.Length];
+        for (int i = 0; i < scan.ranges.Length; i++)
         {
-            float r = scan.ranges[i];
-
-            if (replaceInfinityWithRangeMax && !float.IsFinite(r))
+            float v = scan.ranges[i];
+            if (!float.IsFinite(v))
             {
-                // Convert +Infinity/NaN to rangeMax (some receivers can't handle Inf)
-                r = rangeMax;
+                v = replaceInfinityWithRangeMax ? scan.range_max : 0f;
             }
-
-            AppendFloat(buffer, r);
+            ranges[i] = v;
         }
 
-        wsClient.SendBinary(buffer.ToArray());
-    }
-
-    // ---------------------------
-    // Little-endian writers
-    // ---------------------------
-
-    private static void AppendUInt16(List<byte> buffer, ushort value)
-    {
-        buffer.Add((byte)(value & 0xFF));
-        buffer.Add((byte)((value >> 8) & 0xFF));
-    }
-
-    private static void AppendUInt32(List<byte> buffer, uint value)
-    {
-        buffer.Add((byte)(value & 0xFF));
-        buffer.Add((byte)((value >> 8) & 0xFF));
-        buffer.Add((byte)((value >> 16) & 0xFF));
-        buffer.Add((byte)((value >> 24) & 0xFF));
-    }
-
-    private static void AppendInt32(List<byte> buffer, int value)
-    {
-        unchecked
+        float[] intensities;
+        if (scan.intensities == null || scan.intensities.Length == 0)
         {
-            buffer.Add((byte)(value & 0xFF));
-            buffer.Add((byte)((value >> 8) & 0xFF));
-            buffer.Add((byte)((value >> 16) & 0xFF));
-            buffer.Add((byte)((value >> 24) & 0xFF));
+            intensities = Array.Empty<float>();
         }
-    }
+        else
+        {
+            intensities = scan.intensities;
+        }
 
-    private static void AppendFloat(List<byte> buffer, float value)
-    {
-        var bytes = BitConverter.GetBytes(value);
-        if (!BitConverter.IsLittleEndian) Array.Reverse(bytes);
-        buffer.AddRange(bytes);
+        var msg = new LaserScanRosMsg
+        {
+            header = new HeaderMsg
+            {
+                stamp = new RosTimeMsg
+                {
+                    sec = scan.header.stamp.sec,
+                    nanosec = scan.header.stamp.nanosec
+                },
+                frame_id = scan.header.frame_id
+            },
+            angle_min = scan.angle_min,
+            angle_max = scan.angle_max,
+            angle_increment = scan.angle_increment,
+            time_increment = scan.time_increment,
+            scan_time = scan.scan_time,
+            range_min = scan.range_min,
+            range_max = scan.range_max,
+            ranges = ranges,
+            intensities = intensities
+        };
+
+        wsClient.PublishRaw(topic, JsonUtility.ToJson(msg));
     }
 }
